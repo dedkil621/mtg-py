@@ -100,6 +100,29 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
             role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pet_personality (
+            user_id INTEGER PRIMARY KEY, feed_count INTEGER NOT NULL DEFAULT 0,
+            play_count INTEGER NOT NULL DEFAULT 0, sleep_count INTEGER NOT NULL DEFAULT 0,
+            wash_count INTEGER NOT NULL DEFAULT 0
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pet_album (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            title TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pet_companions (
+            user_id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'Пушистик',
+            adopted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pet_outfits (
+            user_id INTEGER PRIMARY KEY, item TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS adventure_visits (
+            user_id INTEGER NOT NULL, place TEXT NOT NULL, visits INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(user_id, place)
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS birthday_events (
+            user_id INTEGER PRIMARY KEY, celebrated_at TEXT NOT NULL
+        )""")
         conn.commit()
 
 
@@ -180,6 +203,12 @@ def main_keyboard():
         [InlineKeyboardButton(text="🎁 Ежедневный подарок", callback_data="daily"),
          InlineKeyboardButton(text="🏆 Достижения", callback_data="achievements")],
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings")],
+        [InlineKeyboardButton(text="🧭 Приключения", callback_data="adventure"),
+         InlineKeyboardButton(text="👗 Гардероб", callback_data="wardrobe")],
+        [InlineKeyboardButton(text="📸 Фотоальбом", callback_data="album"),
+         InlineKeyboardButton(text="🧩 Коллекции", callback_data="collections")],
+        [InlineKeyboardButton(text="🐾 Друг Сони", callback_data="companion"),
+         InlineKeyboardButton(text="🎂 Праздник", callback_data="birthday")],
     ])
 
 
@@ -343,6 +372,7 @@ async def pet_action(call: CallbackQuery):
         update_pet(uid, cleanliness=100, coins=p["coins"] - 2 if p["coins"] >= 2 else p["coins"])
         answer = "🧼 Соня чистая и довольная!" if p["coins"] >= 2 else "🧼 Соня освежилась бесплатно."
     mark_action(uid, call.data)
+    record_personality(uid, call.data)
     add_xp(uid, 3)
     updated = get_pet(uid)
     await show(call, answer + "\n\n" + pet_text(updated), pet_keyboard())
@@ -480,6 +510,192 @@ async def achievements(call: CallbackQuery):
                main_keyboard())
 
 
+
+
+
+
+def record_personality(user_id: int, action: str):
+    column = {"feed": "feed_count", "play": "play_count",
+              "sleep": "sleep_count", "wash": "wash_count"}.get(action)
+    if not column:
+        return
+    with closing(db()) as conn:
+        conn.execute("INSERT OR IGNORE INTO pet_personality(user_id) VALUES(?)", (user_id,))
+        conn.execute(f"UPDATE pet_personality SET {column}={column}+1 WHERE user_id=?", (user_id,))
+        conn.commit()
+
+
+def personality_label(user_id: int) -> str:
+    with closing(db()) as conn:
+        row = conn.execute("SELECT * FROM pet_personality WHERE user_id=?", (user_id,)).fetchone()
+    if not row:
+        return "любопытная и дружелюбная"
+    scores = {
+        "ласковая и общительная": row["play_count"] + row["feed_count"],
+        "спокойная и мечтательная": row["sleep_count"] * 2,
+        "аккуратная и внимательная": row["wash_count"] * 2,
+    }
+    return max(scores, key=scores.get) if max(scores.values()) else "любопытная и дружелюбная"
+
+
+@dp.callback_query(F.data == "adventure")
+async def adventure_screen(call: CallbackQuery):
+    rows = [
+        [InlineKeyboardButton(text="🌲 Волшебный лес", callback_data="explore:forest")],
+        [InlineKeyboardButton(text="🏖️ Солнечный пляж", callback_data="explore:beach")],
+        [InlineKeyboardButton(text="🏙️ Город чудес", callback_data="explore:city")],
+        [InlineKeyboardButton(text="⬅️ Меню", callback_data="menu")],
+    ]
+    await show(call, "🧭 <b>Приключения Сони</b>\nВыбери место для маленькой прогулки. Иногда там встречаются сюрпризы!", InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.startswith("explore:"))
+async def explore(call: CallbackQuery):
+    uid = call.from_user.id
+    place = call.data.split(":", 1)[1]
+    places = {
+        "forest": ("Волшебный лес", ["Соня нашла блестящий листик 🍃", "На тропинке лежала звёздная пуговица ✨", "Весёлый зайчик поделился ягодами 🍓"]),
+        "beach": ("Солнечный пляж", ["Соня обнаружила красивую ракушку 🐚", "Морской ветер принёс открытку 💌", "На песке нашёлся гладкий цветной камешек 💎"]),
+        "city": ("Город чудес", ["Соня заглянула в уютную кондитерскую 🧁", "Добрый уличный музыкант подарил наклейку 🎵", "Соня заметила необычный фонарик 🏮"]),
+    }
+    if place not in places:
+        await call.answer("Это место пока закрыто.", show_alert=True)
+        return
+    title, events = places[place]
+    event = random.choice(events)
+    reward = random.randint(4, 9)
+    p = get_pet(uid)
+    update_pet(uid, coins=p["coins"] + reward, happiness=p["happiness"] + 5)
+    with closing(db()) as conn:
+        conn.execute("""INSERT INTO adventure_visits(user_id,place,visits) VALUES(?,?,1)
+                        ON CONFLICT(user_id,place) DO UPDATE SET visits=visits+1""", (uid, place))
+        conn.execute("INSERT INTO pet_album(user_id,title,note) VALUES(?,?,?)",
+                     (uid, title, event))
+        conn.commit()
+    add_xp(uid, 4)
+    await show(call, f"🌟 <b>{title}</b>\n{event}\n\n🪙 Соня принесла домой {reward} монет!\n📸 Воспоминание добавлено в фотоальбом.", InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔁 Ещё прогулка", callback_data="adventure")],
+        [InlineKeyboardButton(text="📸 Фотоальбом", callback_data="album")],
+        [InlineKeyboardButton(text="⬅️ Меню", callback_data="menu")],
+    ]))
+
+
+@dp.callback_query(F.data == "album")
+async def album(call: CallbackQuery):
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT title,note,created_at FROM pet_album WHERE user_id=? ORDER BY id DESC LIMIT 10",
+                            (call.from_user.id,)).fetchall()
+    if rows:
+        lines = ["📸 <b>Фотоальбом Сони</b>"]
+        for row in rows:
+            lines.append(f"\n🌟 <b>{escape(row['title'])}</b>\n{escape(row['note'])}")
+        body = "\n".join(lines)
+    else:
+        body = "📸 <b>Фотоальбом пока пуст</b>\nСходи с Соней в приключение — первое воспоминание появится здесь!"
+    await show(call, body, main_keyboard())
+
+
+@dp.callback_query(F.data == "wardrobe")
+async def wardrobe(call: CallbackQuery):
+    uid = call.from_user.id
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT item,quantity FROM inventory WHERE user_id=? AND quantity>0 AND item IN (?,?)",
+                            (uid, "🎀 Бантик", "🧣 Шарфик")).fetchall()
+        worn = conn.execute("SELECT item FROM pet_outfits WHERE user_id=?", (uid,)).fetchone()
+    if rows:
+        buttons = [[InlineKeyboardButton(text=f"Надеть {r['item']}", callback_data="wear:" + r["item"])] for r in rows]
+        buttons.append([InlineKeyboardButton(text="✨ Снять аксессуар", callback_data="wear:none")])
+        buttons.append([InlineKeyboardButton(text="⬅️ Меню", callback_data="menu")])
+        detail = "\n".join(f"• {escape(r['item'])} × {r['quantity']}" for r in rows)
+    else:
+        buttons = [[InlineKeyboardButton(text="🛍️ Открыть магазин", callback_data="shop")],
+                   [InlineKeyboardButton(text="⬅️ Меню", callback_data="menu")]]
+        detail = "Аксессуаров пока нет. Купи бантик в магазине!"
+    current = f"\n\nСейчас надето: {escape(worn['item'])}" if worn else "\n\nСейчас без аксессуара."
+    await show(call, "👗 <b>Гардероб Сони</b>\n" + detail + current, InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@dp.callback_query(F.data.startswith("wear:"))
+async def wear_item(call: CallbackQuery):
+    item = call.data.split(":", 1)[1]
+    uid = call.from_user.id
+    with closing(db()) as conn:
+        if item == "none":
+            conn.execute("DELETE FROM pet_outfits WHERE user_id=?", (uid,))
+            text = "Соня сняла аксессуар и теперь отдыхает в своём обычном образе."
+        else:
+            owned = conn.execute("SELECT quantity FROM inventory WHERE user_id=? AND item=?",
+                                 (uid, item)).fetchone()
+            if not owned or owned["quantity"] <= 0:
+                await call.answer("Такого аксессуара нет в инвентаре.", show_alert=True)
+                return
+            conn.execute("""INSERT INTO pet_outfits(user_id,item) VALUES(?,?)
+                            ON CONFLICT(user_id) DO UPDATE SET item=excluded.item""", (uid, item))
+            text = f"✨ Соня надела {escape(item)}!"
+        conn.commit()
+    await show(call, text, InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👗 Гардероб", callback_data="wardrobe")],
+        [InlineKeyboardButton(text="⬅️ Меню", callback_data="menu")],
+    ]))
+
+
+@dp.callback_query(F.data == "collections")
+async def collections(call: CallbackQuery):
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT item,quantity FROM inventory WHERE user_id=? AND quantity>0 ORDER BY item",
+                            (call.from_user.id,)).fetchall()
+        places = conn.execute("SELECT COUNT(*) AS n FROM adventure_visits WHERE user_id=?",
+                              (call.from_user.id,)).fetchone()["n"]
+    count = sum(r["quantity"] for r in rows)
+    lines = ["🧩 <b>Коллекции</b>", f"🎒 Предметов собрано: {count}", f"🗺️ Исследовано мест: {places}/3", ""]
+    lines.extend(f"• {escape(r['item'])} × {r['quantity']}" for r in rows)
+    if not rows:
+        lines.append("Пока нет предметов — загляни в магазин!")
+    await show(call, "\n".join(lines), main_keyboard())
+
+
+@dp.callback_query(F.data == "companion")
+async def companion(call: CallbackQuery):
+    uid = call.from_user.id
+    with closing(db()) as conn:
+        row = conn.execute("SELECT name FROM pet_companions WHERE user_id=?", (uid,)).fetchone()
+    if row:
+        await show(call, f"🐾 У Сони уже есть маленький друг — <b>{escape(row['name'])}</b>!\nОни вместе исследуют дом и радуются твоим приключениям.", main_keyboard())
+        return
+    p = get_pet(uid)
+    if p["coins"] < 50:
+        await show(call, "🐾 Второй питомец пока ждёт! Для его появления нужно 50 монет. Их можно заработать в играх и приключениях.", main_keyboard())
+        return
+    update_pet(uid, coins=p["coins"] - 50)
+    with closing(db()) as conn:
+        conn.execute("INSERT OR IGNORE INTO pet_companions(user_id,name) VALUES(?,?)", (uid, "Пушистик"))
+        conn.commit()
+    await show(call, "🎉 Знакомься, это Пушистик — новый друг Сони! Теперь дома стало ещё веселее.", main_keyboard())
+
+
+@dp.callback_query(F.data == "birthday")
+async def birthday(call: CallbackQuery):
+    uid = call.from_user.id
+    today = date.today()
+    with closing(db()) as conn:
+        row = conn.execute("SELECT celebrated_at FROM birthday_events WHERE user_id=?", (uid,)).fetchone()
+        if row:
+            try:
+                last = date.fromisoformat(row["celebrated_at"])
+            except ValueError:
+                last = today
+            if (today - last).days < 30:
+                await call.answer("Праздник уже был недавно! Следующий можно устроить позже 🎈", show_alert=True)
+                return
+        conn.execute("""INSERT INTO birthday_events(user_id,celebrated_at) VALUES(?,?)
+                        ON CONFLICT(user_id) DO UPDATE SET celebrated_at=excluded.celebrated_at""",
+                     (uid, today.isoformat()))
+        conn.execute("INSERT INTO pet_album(user_id,title,note) VALUES(?,?,?)",
+                     (uid, "Праздник Сони", "Шарики, угощения и весёлый день! 🎂"))
+        conn.commit()
+    p = get_pet(uid)
+    update_pet(uid, happiness=p["happiness"] + 15, coins=p["coins"] + 15)
+    await show(call, "🎂 <b>У Сони праздник!</b>\n🎈 В комнате появились шарики, а Соня получила праздничное угощение.\n🪙 Бонус: +15 монет!\n📸 Момент сохранён в фотоальбом.", main_keyboard())
 
 
 
@@ -624,6 +840,7 @@ async def talk_to_sonya(message: Message):
         "реальный мир или можешь выполнять действия вне игры. Отвечай обычно коротко. "
         f"Твои игровые показатели сейчас: настроение {mood} ({p['happiness']}/100), "
         f"сытость {p['hunger']}/100, энергия {p['energy']}/100, уровень {p['level']}. "
+        f"Твоя черта характера: {personality_label(message.from_user.id)}. "
         "Учитывай эти показатели в разговоре, но не дави на игрока и не заставляй его "
         "постоянно заходить в игру. Не проси личные данные."
     )
