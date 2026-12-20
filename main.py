@@ -44,6 +44,7 @@ SHOP = {
     "🛏️ Мягкая лежанка": {"price": 25, "kind": "furniture"},
     "🌼 Цветок для комнаты": {"price": 18, "kind": "furniture"},
     "🎀 Бантик": {"price": 15, "kind": "clothes"},
+    "🧣 Шарфик": {"price": 18, "kind": "clothes"},
 }
 QUESTS = [
     ("feed", "Покорми питомца", 8),
@@ -578,6 +579,9 @@ async def explore(call: CallbackQuery):
         [InlineKeyboardButton(text="📸 Фотоальбом", callback_data="album")],
         [InlineKeyboardButton(text="⬅️ Меню", callback_data="menu")],
     ]))
+    await call.message.answer_photo(photo=make_pet_image(get_pet(uid), "play"),
+                                    caption=f"📸 {escape(title)} — {event}")
+
 
 
 @dp.callback_query(F.data == "album")
