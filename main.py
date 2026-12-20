@@ -4,6 +4,8 @@ import logging
 import os
 import random
 import sqlite3
+import tempfile
+from datetime import datetime, timezone
 from io import BytesIO
 
 from PIL import Image, ImageDraw
@@ -15,7 +17,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, Update
+from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, Update, FSInputFile
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 
@@ -88,6 +90,11 @@ def init_db():
         conn.execute("""CREATE TABLE IF NOT EXISTS daily_progress (
             user_id INTEGER NOT NULL, day TEXT NOT NULL, action TEXT NOT NULL,
             PRIMARY KEY(user_id, day, action)
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS user_settings (
+            user_id INTEGER PRIMARY KEY, voice_enabled INTEGER NOT NULL DEFAULT 0,
+            proactive_enabled INTEGER NOT NULL DEFAULT 0, interval_minutes INTEGER NOT NULL DEFAULT 10,
+            last_proactive TEXT
         )""")
         conn.execute("""CREATE TABLE IF NOT EXISTS chat_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
@@ -172,6 +179,7 @@ def main_keyboard():
          InlineKeyboardButton(text="📋 Задания", callback_data="quests")],
         [InlineKeyboardButton(text="🎁 Ежедневный подарок", callback_data="daily"),
          InlineKeyboardButton(text="🏆 Достижения", callback_data="achievements")],
+        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings")],
     ])
 
 
@@ -269,6 +277,38 @@ async def pet_command(message: Message):
 async def help_command(message: Message):
     await message.answer("<b>Команды SONYA PET</b>\n/start — главное меню\n/pet — питомец\n/help — помощь",
                          reply_markup=main_keyboard())
+
+
+@dp.callback_query(F.data == "settings")
+async def settings_screen(call: CallbackQuery):
+    s = get_settings(call.from_user.id)
+    voice = "включён" if s["voice_enabled"] else "выключен"
+    proactive = "включены" if s["proactive_enabled"] else "выключены"
+    await show(call, f"⚙️ <b>Настройки Сони</b>\n\n🔊 Голосовые ответы: {voice}\n💬 Сообщения по расписанию: {proactive}\n⏱ Интервал: {s['interval_minutes']} минут\n\nАвтосообщения выключены по умолчанию.", settings_keyboard(call.from_user.id))
+
+
+@dp.callback_query(F.data == "setting:voice")
+async def toggle_voice(call: CallbackQuery):
+    s = get_settings(call.from_user.id)
+    update_settings(call.from_user.id, voice_enabled=0 if s["voice_enabled"] else 1)
+    await settings_screen(call)
+
+
+@dp.callback_query(F.data == "setting:proactive")
+async def toggle_proactive(call: CallbackQuery):
+    s = get_settings(call.from_user.id)
+    update_settings(call.from_user.id, proactive_enabled=0 if s["proactive_enabled"] else 1)
+    await settings_screen(call)
+
+
+@dp.callback_query(F.data.startswith("interval:"))
+async def set_interval(call: CallbackQuery):
+    minutes = int(call.data.split(":")[1])
+    if minutes not in {10, 30, 60, 180}:
+        await call.answer("Такого интервала нет.", show_alert=True)
+        return
+    update_settings(call.from_user.id, interval_minutes=minutes)
+    await settings_screen(call)
 
 
 @dp.callback_query(F.data == "menu")
@@ -441,6 +481,103 @@ async def achievements(call: CallbackQuery):
 
 
 
+
+
+def get_settings(user_id: int):
+    with closing(db()) as conn:
+        conn.execute("INSERT OR IGNORE INTO user_settings(user_id) VALUES(?)", (user_id,))
+        row = conn.execute("SELECT * FROM user_settings WHERE user_id=?", (user_id,)).fetchone()
+        conn.commit()
+    return dict(row)
+
+
+def update_settings(user_id: int, **values):
+    allowed = {"voice_enabled", "proactive_enabled", "interval_minutes", "last_proactive"}
+    values = {k: v for k, v in values.items() if k in allowed}
+    if not values:
+        return
+    get_settings(user_id)
+    assignments = ", ".join(f"{key}=?" for key in values)
+    with closing(db()) as conn:
+        conn.execute(f"UPDATE user_settings SET {assignments} WHERE user_id=?",
+                     (*values.values(), user_id))
+        conn.commit()
+
+
+def settings_keyboard(user_id: int):
+    s = get_settings(user_id)
+    voice = "🔊 Голос: ВКЛ" if s["voice_enabled"] else "🔇 Голос: ВЫКЛ"
+    proactive = "💬 Сообщения: ВКЛ" if s["proactive_enabled"] else "💬 Сообщения: ВЫКЛ"
+    intervals = [10, 30, 60, 180]
+    rows = [
+        [InlineKeyboardButton(text=voice, callback_data="setting:voice")],
+        [InlineKeyboardButton(text=proactive, callback_data="setting:proactive")],
+        [InlineKeyboardButton(text=f"{'✓ ' if s['interval_minutes']==m else ''}{m} мин", callback_data=f"interval:{m}")
+         for m in intervals],
+        [InlineKeyboardButton(text="⬅️ Меню", callback_data="menu")],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def send_voice_text(user_id: int, text: str):
+    try:
+        import edge_tts
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+            path = tmp.name
+        try:
+            communicate = edge_tts.Communicate(text[:900], "ru-RU-SvetlanaNeural")
+            await communicate.save(path)
+            await bot.send_voice(user_id, FSInputFile(path, filename="sonya.mp3"))
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    except Exception:
+        log.exception("Text-to-speech failed for user %s", user_id)
+
+
+PROACTIVE_MESSAGES = [
+    "Привет! Я тут немного помечтала о нашем следующем приключении 🐾",
+    "Как насчёт небольшой игры? Я готова повеселиться 🎾",
+    "У меня сегодня отличное настроение! Расскажешь, как твои дела? 💖",
+    "Давай когда-нибудь украсим мой домик ещё уютнее 🏠",
+    "Мрр! Я просто заглянула пожелать тебе хорошего дня 🌼",
+    "Кажется, нам пора придумать новое приключение! ✨",
+]
+
+
+async def proactive_message_loop():
+    while True:
+        try:
+            if bot:
+                now = datetime.now(timezone.utc)
+                with closing(db()) as conn:
+                    rows = conn.execute(
+                        "SELECT user_id, interval_minutes, last_proactive FROM user_settings WHERE proactive_enabled=1"
+                    ).fetchall()
+                for row in rows:
+                    due = True
+                    if row["last_proactive"]:
+                        try:
+                            last = datetime.fromisoformat(row["last_proactive"])
+                            due = (now - last).total_seconds() >= row["interval_minutes"] * 60
+                        except ValueError:
+                            due = True
+                    if due:
+                        message_text = random.choice(PROACTIVE_MESSAGES)
+                        try:
+                            await bot.send_message(row["user_id"], message_text)
+                            update_settings(row["user_id"], last_proactive=now.isoformat())
+                            if get_settings(row["user_id"])["voice_enabled"]:
+                                await send_voice_text(row["user_id"], message_text)
+                        except Exception as exc:
+                            log.warning("Proactive message failed for user %s: %s", row["user_id"], exc)
+        except Exception:
+            log.exception("Proactive message loop failed")
+        await asyncio.sleep(30)
+
+
 def load_chat_history(user_id: int, limit: int = 12):
     with closing(db()) as conn:
         rows = conn.execute(
@@ -518,6 +655,8 @@ async def talk_to_sonya(message: Message):
         save_chat_message(message.from_user.id, "user", message.text)
         save_chat_message(message.from_user.id, "assistant", answer)
         await message.answer(escape(answer))
+        if get_settings(message.from_user.id)["voice_enabled"]:
+            await send_voice_text(message.from_user.id, answer)
     except asyncio.TimeoutError:
         await message.answer("🐾 Я задумалась слишком надолго. Попробуй ещё раз!")
     except Exception:
@@ -553,6 +692,7 @@ async def telegram_webhook(request: Request):
 @app.on_event("startup")
 async def on_startup():
     init_db()
+    app.state.proactive_task = asyncio.create_task(proactive_message_loop())
     if bot and BASE_URL:
         await bot.set_webhook(BASE_URL + WEBHOOK_PATH, secret_token=WEBHOOK_SECRET or None,
                               drop_pending_updates=False)
@@ -563,6 +703,13 @@ async def on_startup():
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    task = getattr(app.state, "proactive_task", None)
+    if task:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
     if bot:
         await bot.session.close()
 
