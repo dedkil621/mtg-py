@@ -4,6 +4,9 @@ import logging
 import os
 import random
 import sqlite3
+from io import BytesIO
+
+from PIL import Image, ImageDraw
 from contextlib import closing
 from datetime import date
 from html import escape
@@ -182,6 +185,55 @@ def pet_keyboard():
     ])
 
 
+
+def make_pet_image(p, action: str) -> BytesIO:
+    """Draw a state-aware pet portrait for Telegram."""
+    image = Image.new("RGB", (720, 720), (248, 239, 220))
+    d = ImageDraw.Draw(image)
+    d.rounded_rectangle((38, 38, 682, 682), radius=54, fill=(255, 250, 240), outline=(230, 211, 183), width=5)
+    d.ellipse((135, 480, 585, 620), fill=(238, 224, 201))
+    fur, dark = (244, 181, 111), (105, 70, 53)
+    d.polygon([(205, 250), (215, 105), (330, 205)], fill=fur, outline=dark)
+    d.polygon([(390, 205), (510, 105), (520, 250)], fill=fur, outline=dark)
+    d.polygon([(231, 210), (226, 145), (286, 205)], fill=(226, 137, 139))
+    d.polygon([(435, 205), (494, 145), (489, 210)], fill=(226, 137, 139))
+    d.ellipse((170, 170, 550, 535), fill=fur, outline=dark, width=8)
+    d.ellipse((265, 325, 295, 365), fill=dark)
+    d.ellipse((425, 325, 455, 365), fill=dark)
+    d.ellipse((275, 333, 283, 343), fill="white")
+    d.ellipse((435, 333, 443, 343), fill="white")
+    d.polygon([(345, 385), (375, 385), (360, 405)], fill=(177, 91, 91))
+    d.arc((312, 392, 360, 435), 5, 120, fill=dark, width=5)
+    d.arc((360, 392, 408, 435), 60, 175, fill=dark, width=5)
+    d.ellipse((225, 390, 285, 425), fill=(239, 143, 137))
+    d.ellipse((435, 390, 495, 425), fill=(239, 143, 137))
+    if action == "feed":
+        d.rounded_rectangle((285, 535, 435, 590), radius=22, fill=(120, 177, 207), outline=dark, width=5)
+        d.ellipse((295, 520, 425, 560), fill=(205, 113, 83), outline=dark, width=4)
+        label = "YUMMY!"
+    elif action == "wash":
+        for x, y, r in [(170, 285, 18), (520, 300, 22), (190, 450, 13), (500, 455, 15)]:
+            d.ellipse((x-r, y-r, x+r, y+r), outline=(116, 190, 218), width=5)
+        label = "FRESH & CLEAN"
+    elif action == "sleep":
+        d.arc((260, 310, 310, 365), 190, 350, fill=dark, width=6)
+        d.arc((410, 310, 460, 365), 190, 350, fill=dark, width=6)
+        d.text((500, 150), "Z z Z", fill=(116, 151, 190))
+        label = "SWEET DREAMS"
+    elif action == "play":
+        d.ellipse((500, 520, 585, 605), fill=(235, 104, 104), outline=dark, width=5)
+        d.arc((500, 520, 585, 605), 30, 210, fill="white", width=7)
+        label = "SO MUCH FUN!"
+    else:
+        label = "HELLO!"
+    d.text((235, 625), label, fill=dark, stroke_width=1)
+    d.text((260, 75), "SONYA PET", fill=dark, stroke_width=1)
+    bio = BytesIO()
+    image.save(bio, format="PNG")
+    bio.seek(0)
+    return bio
+
+
 def pet_text(p):
     mood = "😊 Радуется" if p["happiness"] >= 65 else "😐 Спокойный" if p["happiness"] >= 30 else "🥺 Грустит"
     return (
@@ -252,7 +304,10 @@ async def pet_action(call: CallbackQuery):
         answer = "🧼 Соня чистая и довольная!" if p["coins"] >= 2 else "🧼 Соня освежилась бесплатно."
     mark_action(uid, call.data)
     add_xp(uid, 3)
-    await show(call, answer + "\n\n" + pet_text(get_pet(uid)), pet_keyboard())
+    updated = get_pet(uid)
+    await show(call, answer + "\n\n" + pet_text(updated), pet_keyboard())
+    photo = make_pet_image(updated, call.data)
+    await call.message.answer_photo(photo=photo, caption=f"🐾 {escape(updated['pet_name'])} — {answer}")
 
 
 @dp.callback_query(F.data == "shop")
