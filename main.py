@@ -945,20 +945,37 @@ async def telegram_webhook(request: Request):
     return JSONResponse({"ok": True})
 
 
+async def run_telegram_polling():
+    try:
+        # Use standard Telegram long polling; this removes any old webhook binding.
+        await bot.delete_webhook(drop_pending_updates=False)
+        log.info("SONYA PET polling started")
+        await dp.start_polling(bot)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("Telegram polling stopped unexpectedly")
+
+
 @app.on_event("startup")
 async def on_startup():
     init_db()
     app.state.proactive_task = asyncio.create_task(proactive_message_loop())
-    if bot and BASE_URL:
-        await bot.set_webhook(BASE_URL + WEBHOOK_PATH, secret_token=WEBHOOK_SECRET or None,
-                              drop_pending_updates=False)
-        log.info("SONYA PET 2.0 webhook configured")
-    elif not BOT_TOKEN:
+    if bot:
+        app.state.telegram_polling_task = asyncio.create_task(run_telegram_polling())
+    else:
         log.warning("BOT_TOKEN is missing; add it in Render environment variables")
 
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    polling_task = getattr(app.state, "telegram_polling_task", None)
+    if polling_task:
+        polling_task.cancel()
+        try:
+            await polling_task
+        except asyncio.CancelledError:
+            pass
     task = getattr(app.state, "proactive_task", None)
     if task:
         task.cancel()
