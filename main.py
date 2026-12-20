@@ -5,6 +5,7 @@ import os
 import random
 import sqlite3
 import tempfile
+from collections import defaultdict
 from datetime import datetime, timezone
 from io import BytesIO
 
@@ -29,12 +30,14 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 DB_PATH = os.getenv("DB_PATH", "/tmp/sonya_pet.sqlite3")
 WEBHOOK_PATH = "/telegram/webhook"
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_KEY", os.getenv("GROQ_API_KEY", "")).strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 
 bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) if BOT_TOKEN else None
 dp = Dispatcher()
-app = FastAPI(title="SONYA PET")
+muted_chats = set()
+business_history = defaultdict(list)
+app = FastAPI(title="SONYA PET Business")
 
 SHOP = {
     "🍎 Яблоко": {"price": 3, "kind": "food"},
@@ -95,8 +98,15 @@ def init_db():
         conn.execute("""CREATE TABLE IF NOT EXISTS user_settings (
             user_id INTEGER PRIMARY KEY, voice_enabled INTEGER NOT NULL DEFAULT 0,
             proactive_enabled INTEGER NOT NULL DEFAULT 0, interval_minutes INTEGER NOT NULL DEFAULT 10,
-            last_proactive TEXT
+            last_proactive TEXT, chat_id INTEGER, business_connection_id TEXT
         )""")
+        settings_columns = {r["name"] for r in conn.execute("PRAGMA table_info(user_settings)")}
+        for name, definition in {
+            "chat_id": "INTEGER",
+            "business_connection_id": "TEXT",
+        }.items():
+            if name not in settings_columns:
+                conn.execute(f"ALTER TABLE user_settings ADD COLUMN {name} {definition}")
         conn.execute("""CREATE TABLE IF NOT EXISTS chat_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
             role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -296,20 +306,111 @@ async def show(call: CallbackQuery, text: str, keyboard=None):
         await call.message.answer(text, reply_markup=keyboard)
 
 
-@dp.message(CommandStart())
+
+async def ask_business_ai(chat_id: int, prompt: str) -> str:
+    if not GROQ_API_KEY:
+        return "ИИ не настроен: добавь GROQ_KEY в переменные Render."
+    messages = [{
+        "role": "system",
+        "content": "Ты Соня — дружелюбный виртуальный питомец и помощник. Отвечай по-русски, коротко и естественно. Не выдавай себя за владельца Telegram-аккаунта."
+    }]
+    messages.extend(business_history[chat_id][-8:])
+    messages.append({"role": "user", "content": prompt[:2000]})
+    timeout = aiohttp.ClientTimeout(total=35)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
+            json={"model": GROQ_MODEL, "messages": messages, "temperature": 0.7, "max_tokens": 400},
+        ) as response:
+            data = await response.json(content_type=None)
+            if response.status >= 400:
+                logging.error("Groq business command failed: %s", str(data)[:400])
+                return "Не удалось получить ответ от ИИ. Проверь GROQ_KEY."
+            answer = data["choices"][0]["message"]["content"].strip()
+    business_history[chat_id].extend([
+        {"role": "user", "content": prompt[:2000]},
+        {"role": "assistant", "content": answer},
+    ])
+    business_history[chat_id] = business_history[chat_id][-12:]
+    return answer or "Мрр... я задумалась. Попробуй ещё раз! 🐾"
+
+
+@dp.business_message(F.text.startswith("."))
+async def business_commands(message: Message, bot: Bot):
+    if not message.business_connection_id or not message.from_user:
+        return
+    try:
+        connection = await bot.get_business_connection(message.business_connection_id)
+    except Exception:
+        logging.exception("Could not read Telegram Business connection")
+        return
+    if not connection or not connection.user or connection.user.id != message.from_user.id:
+        await message.answer("Команды управления доступны владельцу бизнес-аккаунта.")
+        return
+
+    command = message.text.strip()
+    chat_id = message.chat.id
+    if command == ".help":
+        await message.answer(
+            "🐾 <b>SONYA PET Business</b>\n"
+            "/start — открыть питомца\n/pet — показатели\n/help — помощь\n"
+            ".groq — проверить ИИ\n.avto текст — ответить через ИИ\n"
+            ".mute — включить/выключить ответы Сони в этом чате\n"
+            ".spam 5 текст — до 15 сообщений только в этом чате."
+        )
+    elif command == ".groq":
+        await message.answer(await ask_business_ai(chat_id, "Коротко представься как Соня."))
+    elif command.startswith(".avto "):
+        prompt = command[6:].strip()
+        if prompt:
+            await message.answer(await ask_business_ai(chat_id, prompt))
+    elif command == ".mute":
+        if chat_id in muted_chats:
+            muted_chats.remove(chat_id)
+            await message.answer("Автоответы Сони снова включены в этом чате.")
+        else:
+            muted_chats.add(chat_id)
+            await message.answer("Автоответы Сони выключены в этом чате.")
+    elif command.startswith(".spam "):
+        parts = command.split(maxsplit=2)
+        if len(parts) != 3:
+            await message.answer("Формат: .spam 5 текст")
+            return
+        try:
+            count = max(1, min(int(parts[1]), 15))
+        except ValueError:
+            await message.answer("Укажи число от 1 до 15.")
+            return
+        body = parts[2].strip()
+        if not body:
+            return
+        for index in range(count):
+            await message.answer(body)
+            if index < count - 1:
+                await asyncio.sleep(2)
+
+
+@dp.business_message(CommandStart())
 async def start(message: Message):
+    update_settings(message.from_user.id, chat_id=message.chat.id,
+                    business_connection_id=message.business_connection_id)
     p = get_pet(message.from_user.id)
     await message.answer("Привет! Это <b>SONYA PET 2.0</b> 🐾\nТвой питомец ждёт заботы, игр и новых приключений!\n\n"
                          + pet_text(p), reply_markup=main_keyboard())
 
 
-@dp.message(Command("pet"))
+@dp.business_message(Command("pet"))
 async def pet_command(message: Message):
+    update_settings(message.from_user.id, chat_id=message.chat.id,
+                    business_connection_id=message.business_connection_id)
     await message.answer(pet_text(get_pet(message.from_user.id)), reply_markup=pet_keyboard())
 
 
-@dp.message(Command("help"))
+@dp.business_message(Command("help"))
 async def help_command(message: Message):
+    update_settings(message.from_user.id, chat_id=message.chat.id,
+                    business_connection_id=message.business_connection_id)
     await message.answer("<b>Команды SONYA PET</b>\n/start — главное меню\n/pet — питомец\n/help — помощь",
                          reply_markup=main_keyboard())
 
@@ -717,7 +818,8 @@ def get_settings(user_id: int):
 
 
 def update_settings(user_id: int, **values):
-    allowed = {"voice_enabled", "proactive_enabled", "interval_minutes", "last_proactive"}
+    allowed = {"voice_enabled", "proactive_enabled", "interval_minutes", "last_proactive",
+               "chat_id", "business_connection_id"}
     values = {k: v for k, v in values.items() if k in allowed}
     if not values:
         return
@@ -744,7 +846,7 @@ def settings_keyboard(user_id: int):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def send_voice_text(user_id: int, text: str):
+async def send_voice_text(chat_id: int, text: str, business_connection_id: str | None = None):
     if not bot:
         return False
 
@@ -768,19 +870,21 @@ async def send_voice_text(user_id: int, text: str):
                 if not os.path.exists(path) or os.path.getsize(path) < 1000:
                     raise RuntimeError("TTS returned an empty audio file")
                 await bot.send_voice(
-                    user_id, FSInputFile(path, filename="sonya.mp3")
+                    chat_id=chat_id,
+                    voice=FSInputFile(path, filename="sonya.mp3"),
+                    business_connection_id=business_connection_id,
                 )
-                log.info("Voice reply sent to user %s using %s", user_id, voice)
+                log.info("Voice reply sent to chat %s using %s", chat_id, voice)
                 return True
             except Exception as exc:
                 last_error = exc
                 log.warning(
-                    "TTS attempt %s/4 failed for user %s with %s: %s",
-                    attempt + 1, user_id, voice, exc
+                    "TTS attempt %s/4 failed for chat %s with %s: %s",
+                    attempt + 1, chat_id, voice, exc
                 )
                 if attempt < 3:
                     await asyncio.sleep(1.5 * (attempt + 1))
-        log.error("All TTS attempts failed for user %s: %r", user_id, last_error)
+        log.error("All TTS attempts failed for chat %s: %r", chat_id, last_error)
         return False
     except ImportError:
         log.exception("edge-tts is not installed")
@@ -809,7 +913,7 @@ async def proactive_message_loop():
                 now = datetime.now(timezone.utc)
                 with closing(db()) as conn:
                     rows = conn.execute(
-                        "SELECT user_id, interval_minutes, last_proactive FROM user_settings WHERE proactive_enabled=1"
+                        "SELECT user_id, interval_minutes, last_proactive, chat_id, business_connection_id FROM user_settings WHERE proactive_enabled=1 AND chat_id IS NOT NULL AND business_connection_id IS NOT NULL"
                     ).fetchall()
                 for row in rows:
                     due = True
@@ -822,12 +926,18 @@ async def proactive_message_loop():
                     if due:
                         message_text = random.choice(PROACTIVE_MESSAGES)
                         try:
-                            await bot.send_message(row["user_id"], message_text)
+                            await bot.send_message(
+                                chat_id=row["chat_id"],
+                                text=message_text,
+                                business_connection_id=row["business_connection_id"],
+                            )
                             update_settings(row["user_id"], last_proactive=now.isoformat())
                             if get_settings(row["user_id"])["voice_enabled"]:
-                                await send_voice_text(row["user_id"], message_text)
+                                await send_voice_text(
+                                    row["chat_id"], message_text, row["business_connection_id"]
+                                )
                         except Exception as exc:
-                            log.warning("Proactive message failed for user %s: %s", row["user_id"], exc)
+                            log.warning("Proactive message failed for chat %s: %s", row["chat_id"], exc)
         except Exception:
             log.exception("Proactive message loop failed")
         await asyncio.sleep(30)
@@ -852,7 +962,7 @@ def save_chat_message(user_id: int, role: str, content: str):
         conn.commit()
 
 
-@dp.message(Command("forgetchat"))
+@dp.business_message(Command("forgetchat"))
 async def forget_chat(message: Message):
     with closing(db()) as conn:
         conn.execute("DELETE FROM chat_history WHERE user_id=?", (message.from_user.id,))
@@ -860,11 +970,24 @@ async def forget_chat(message: Message):
     await message.answer("🧠 Я очистила историю наших разговоров. Начнём с чистого листа!")
 
 
-@dp.message(F.text & ~F.text.startswith("/"))
+@dp.business_message(F.text & ~F.text.startswith("/"))
 async def talk_to_sonya(message: Message):
+    if not bot or not message.business_connection_id or not message.from_user:
+        return
+    try:
+        connection = await bot.get_business_connection(message.business_connection_id)
+    except Exception:
+        log.exception("Could not verify Business connection for incoming message")
+        return
+    if not connection or not connection.user or connection.user.id == message.from_user.id:
+        return
+    if message.chat.id in muted_chats:
+        return
+    update_settings(message.from_user.id, chat_id=message.chat.id,
+                    business_connection_id=message.business_connection_id)
     if not GROQ_API_KEY:
         await message.answer(
-            "🐾 Я пока не подключила свои мысли! Добавь GROQ_API_KEY в переменные Render, "
+            "🐾 Я пока не подключила свои мысли! Добавь GROQ_KEY в переменные Render, "
             "и мы сможем болтать.\n\nКоманда для очистки памяти: /forgetchat"
         )
         return
@@ -912,7 +1035,7 @@ async def talk_to_sonya(message: Message):
         save_chat_message(message.from_user.id, "assistant", answer)
         await message.answer(escape(answer))
         if get_settings(message.from_user.id)["voice_enabled"]:
-            await send_voice_text(message.from_user.id, answer)
+            await send_voice_text(message.chat.id, answer, message.business_connection_id)
     except asyncio.TimeoutError:
         await message.answer("🐾 Я задумалась слишком надолго. Попробуй ещё раз!")
     except Exception:
@@ -922,12 +1045,12 @@ async def talk_to_sonya(message: Message):
 
 @app.get("/")
 async def home():
-    return {"app": "SONYA PET", "status": "ok", "version": "2.0"}
+    return {"app": "SONYA PET Business", "status": "ok", "version": "3.0"}
 
 
 @app.get("/healthz")
 async def health():
-    return {"status": "ok", "bot_token_configured": bool(BOT_TOKEN), "version": "2.0"}
+    return {"status": "ok", "bot_token_configured": bool(BOT_TOKEN), "version": "3.0"}
 
 
 @app.post(WEBHOOK_PATH)
@@ -950,9 +1073,13 @@ async def on_startup():
     init_db()
     app.state.proactive_task = asyncio.create_task(proactive_message_loop())
     if bot and BASE_URL:
-        await bot.set_webhook(BASE_URL + WEBHOOK_PATH, secret_token=WEBHOOK_SECRET or None,
-                              drop_pending_updates=False)
-        log.info("SONYA PET 2.0 webhook configured")
+        await bot.set_webhook(
+            BASE_URL + WEBHOOK_PATH,
+            secret_token=WEBHOOK_SECRET or None,
+            drop_pending_updates=False,
+            allowed_updates=dp.resolve_used_update_types(),
+        )
+        log.info("SONYA PET Business webhook configured")
     elif not BOT_TOKEN:
         log.warning("BOT_TOKEN is missing; add it in Render environment variables")
 
