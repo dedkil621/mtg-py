@@ -740,21 +740,51 @@ def settings_keyboard(user_id: int):
 
 
 async def send_voice_text(user_id: int, text: str):
+    if not bot:
+        return False
+
+    # Edge TTS may occasionally close its websocket before returning audio.
+    # Retry with another Russian voice before giving up.
+    voices = ("ru-RU-DmitryNeural", "ru-RU-SvetlanaNeural")
+    last_error = None
+    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+        path = tmp.name
     try:
         import edge_tts
-        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
-            path = tmp.name
-        try:
-            communicate = edge_tts.Communicate(text[:900], "ru-RU-SvetlanaNeural")
-            await communicate.save(path)
-            await bot.send_voice(user_id, FSInputFile(path, filename="sonya.mp3"))
-        finally:
+        for attempt in range(4):
+            voice = voices[attempt % len(voices)]
             try:
-                os.unlink(path)
-            except OSError:
-                pass
-    except Exception:
-        log.exception("Text-to-speech failed for user %s", user_id)
+                if os.path.exists(path):
+                    os.unlink(path)
+                communicate = edge_tts.Communicate(
+                    text[:900], voice, rate="+0%", volume="+0%"
+                )
+                await asyncio.wait_for(communicate.save(path), timeout=25)
+                if not os.path.exists(path) or os.path.getsize(path) < 1000:
+                    raise RuntimeError("TTS returned an empty audio file")
+                await bot.send_voice(
+                    user_id, FSInputFile(path, filename="sonya.mp3")
+                )
+                log.info("Voice reply sent to user %s using %s", user_id, voice)
+                return True
+            except Exception as exc:
+                last_error = exc
+                log.warning(
+                    "TTS attempt %s/4 failed for user %s with %s: %s",
+                    attempt + 1, user_id, voice, exc
+                )
+                if attempt < 3:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+        log.error("All TTS attempts failed for user %s: %r", user_id, last_error)
+        return False
+    except ImportError:
+        log.exception("edge-tts is not installed")
+        return False
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 PROACTIVE_MESSAGES = [
