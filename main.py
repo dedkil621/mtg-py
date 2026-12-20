@@ -1,9 +1,11 @@
 import asyncio
 import logging
 import os
+import random
 import sqlite3
 from contextlib import closing
-from pathlib import Path
+from datetime import date
+from html import escape
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
@@ -26,6 +28,21 @@ bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) if
 dp = Dispatcher()
 app = FastAPI(title="SONYA PET")
 
+SHOP = {
+    "🍎 Яблоко": {"price": 3, "kind": "food"},
+    "🍗 Вкусный корм": {"price": 8, "kind": "food"},
+    "🎾 Мячик": {"price": 12, "kind": "toy"},
+    "🧸 Плюшевый мишка": {"price": 20, "kind": "toy"},
+    "🛏️ Мягкая лежанка": {"price": 25, "kind": "furniture"},
+    "🌼 Цветок для комнаты": {"price": 18, "kind": "furniture"},
+    "🎀 Бантик": {"price": 15, "kind": "clothes"},
+}
+QUESTS = [
+    ("feed", "Покорми питомца", 8),
+    ("play", "Поиграй с питомцем", 8),
+    ("sleep", "Дай питомцу отдохнуть", 8),
+]
+
 
 def db():
     conn = sqlite3.connect(DB_PATH)
@@ -35,74 +52,153 @@ def db():
 
 def init_db():
     with closing(db()) as conn:
-        conn.execute("""
-        CREATE TABLE IF NOT EXISTS pets (
-            user_id INTEGER PRIMARY KEY,
-            pet_name TEXT NOT NULL DEFAULT 'Соня',
-            level INTEGER NOT NULL DEFAULT 1,
-            xp INTEGER NOT NULL DEFAULT 0,
-            hunger INTEGER NOT NULL DEFAULT 25,
-            happiness INTEGER NOT NULL DEFAULT 80,
-            energy INTEGER NOT NULL DEFAULT 80,
-            coins INTEGER NOT NULL DEFAULT 20
-        )
-        """)
+        conn.execute("""CREATE TABLE IF NOT EXISTS pets (
+            user_id INTEGER PRIMARY KEY, pet_name TEXT NOT NULL DEFAULT 'Соня',
+            level INTEGER NOT NULL DEFAULT 1, xp INTEGER NOT NULL DEFAULT 0,
+            hunger INTEGER NOT NULL DEFAULT 25, happiness INTEGER NOT NULL DEFAULT 80,
+            energy INTEGER NOT NULL DEFAULT 80, coins INTEGER NOT NULL DEFAULT 20,
+            cleanliness INTEGER NOT NULL DEFAULT 80, room_level INTEGER NOT NULL DEFAULT 1,
+            streak INTEGER NOT NULL DEFAULT 0, last_daily TEXT, last_seen TEXT
+        )""")
+        # Migrate existing installations without deleting players' progress.
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(pets)")}
+        for name, definition in {
+            "cleanliness": "INTEGER NOT NULL DEFAULT 80",
+            "room_level": "INTEGER NOT NULL DEFAULT 1",
+            "streak": "INTEGER NOT NULL DEFAULT 0",
+            "last_daily": "TEXT",
+            "last_seen": "TEXT",
+        }.items():
+            if name not in columns:
+                conn.execute(f"ALTER TABLE pets ADD COLUMN {name} {definition}")
+        conn.execute("""CREATE TABLE IF NOT EXISTS inventory (
+            user_id INTEGER NOT NULL, item TEXT NOT NULL, quantity INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(user_id, item)
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS achievements (
+            user_id INTEGER NOT NULL, code TEXT NOT NULL, title TEXT NOT NULL,
+            PRIMARY KEY(user_id, code)
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS daily_progress (
+            user_id INTEGER NOT NULL, day TEXT NOT NULL, action TEXT NOT NULL,
+            PRIMARY KEY(user_id, day, action)
+        )""")
         conn.commit()
 
 
 def get_pet(user_id: int):
+    today = date.today().isoformat()
     with closing(db()) as conn:
         row = conn.execute("SELECT * FROM pets WHERE user_id=?", (user_id,)).fetchone()
         if row is None:
-            conn.execute("INSERT INTO pets(user_id) VALUES(?)", (user_id,))
+            conn.execute("INSERT INTO pets(user_id, last_seen) VALUES(?, ?)", (user_id, today))
             conn.commit()
             row = conn.execute("SELECT * FROM pets WHERE user_id=?", (user_id,)).fetchone()
-        return dict(row)
+        p = dict(row)
+        # Gentle daily needs decay, capped to avoid punishing long breaks.
+        if p.get("last_seen") != today:
+            days = 1
+            if p.get("last_seen"):
+                try:
+                    days = min(3, max(1, (date.today() - date.fromisoformat(p["last_seen"])).days))
+                except ValueError:
+                    pass
+            conn.execute(
+                "UPDATE pets SET hunger=?, happiness=?, energy=?, cleanliness=?, last_seen=? WHERE user_id=?",
+                (max(0, p["hunger"] - 8 * days), max(0, p["happiness"] - 4 * days),
+                 min(100, p["energy"] + 5 * days), max(0, p["cleanliness"] - 5 * days), today, user_id)
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM pets WHERE user_id=?", (user_id,)).fetchone()
+            p = dict(row)
+        return p
 
 
 def update_pet(user_id: int, **values):
-    allowed = {"pet_name", "level", "xp", "hunger", "happiness", "energy", "coins"}
-    values = {k: max(0, min(100, v)) if k in {"hunger", "happiness", "energy"} else v
+    allowed = {"pet_name", "level", "xp", "hunger", "happiness", "energy", "coins",
+               "cleanliness", "room_level", "streak", "last_daily", "last_seen"}
+    values = {k: (max(0, min(100, v)) if k in {"hunger", "happiness", "energy", "cleanliness"} else v)
               for k, v in values.items() if k in allowed}
     if not values:
         return
     assignments = ", ".join(f"{key}=?" for key in values)
     with closing(db()) as conn:
-        conn.execute(f"UPDATE pets SET {assignments} WHERE user_id=?",
-                     (*values.values(), user_id))
+        conn.execute(f"UPDATE pets SET {assignments} WHERE user_id=?", (*values.values(), user_id))
         conn.commit()
+
+
+def add_xp(user_id: int, amount: int):
+    p = get_pet(user_id)
+    xp = p["xp"] + amount
+    level = p["level"]
+    while xp >= level * 25:
+        xp -= level * 25
+        level += 1
+    update_pet(user_id, xp=xp, level=level)
+
+
+def mark_action(user_id: int, action: str):
+    today = date.today().isoformat()
+    with closing(db()) as conn:
+        conn.execute("INSERT OR IGNORE INTO daily_progress(user_id, day, action) VALUES(?,?,?)",
+                     (user_id, today, action))
+        conn.commit()
+
+
+def inventory_text(user_id: int):
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT item, quantity FROM inventory WHERE user_id=? AND quantity>0 ORDER BY item",
+                            (user_id,)).fetchall()
+    return "\n".join(f"• {escape(r['item'])} × {r['quantity']}" for r in rows) or "Пока пусто. Загляни в магазин!"
+
+
+def main_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🐾 Мой питомец", callback_data="pet"),
+         InlineKeyboardButton(text="🏠 Мой дом", callback_data="room")],
+        [InlineKeyboardButton(text="🛍️ Магазин", callback_data="shop"),
+         InlineKeyboardButton(text="🎒 Инвентарь", callback_data="inventory")],
+        [InlineKeyboardButton(text="🎮 Мини-игра", callback_data="game"),
+         InlineKeyboardButton(text="📋 Задания", callback_data="quests")],
+        [InlineKeyboardButton(text="🎁 Ежедневный подарок", callback_data="daily"),
+         InlineKeyboardButton(text="🏆 Достижения", callback_data="achievements")],
+    ])
 
 
 def pet_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🍎 Покормить", callback_data="feed"),
          InlineKeyboardButton(text="🎾 Поиграть", callback_data="play")],
-        [InlineKeyboardButton(text="😴 Уложить спать", callback_data="sleep"),
-         InlineKeyboardButton(text="📊 Состояние", callback_data="status")]
+        [InlineKeyboardButton(text="😴 Отдых", callback_data="sleep"),
+         InlineKeyboardButton(text="🧼 Помыть", callback_data="wash")],
+        [InlineKeyboardButton(text="⬅️ Меню", callback_data="menu")],
     ])
 
 
 def pet_text(p):
+    mood = "😊 Радуется" if p["happiness"] >= 65 else "😐 Спокойный" if p["happiness"] >= 30 else "🥺 Грустит"
     return (
-        f"🐾 <b>{p['pet_name']} — твой питомец</b>\n"
-        f"⭐ Уровень: {p['level']} · Опыт: {p['xp']}\n"
-        f"🍎 Сытость: {p['hunger']}/100\n"
-        f"💖 Настроение: {p['happiness']}/100\n"
-        f"⚡ Энергия: {p['energy']}/100\n"
-        f"🪙 Монеты: {p['coins']}\n\n"
-        "Заботься о Соне каждый день!"
+        f"🐾 <b>{escape(p['pet_name'])}</b> · {mood}\n"
+        f"⭐ Уровень: {p['level']} · Опыт: {p['xp']}/{p['level'] * 25}\n"
+        f"🍎 Сытость: {p['hunger']}/100\n💖 Настроение: {p['happiness']}/100\n"
+        f"⚡ Энергия: {p['energy']}/100\n🧼 Чистота: {p['cleanliness']}/100\n"
+        f"🪙 Монеты: {p['coins']}"
     )
+
+
+async def show(call: CallbackQuery, text: str, keyboard=None):
+    await call.answer()
+    try:
+        await call.message.edit_text(text, reply_markup=keyboard)
+    except Exception:
+        await call.message.answer(text, reply_markup=keyboard)
 
 
 @dp.message(CommandStart())
 async def start(message: Message):
     p = get_pet(message.from_user.id)
-    await message.answer(
-        "Привет! Я <b>SONYA PET</b> 🐾\n\n"
-        "Это твой виртуальный питомец. Корми его, играй с ним и помогай ему отдыхать!\n\n"
-        + pet_text(p),
-        reply_markup=pet_keyboard()
-    )
+    await message.answer("Привет! Это <b>SONYA PET 2.0</b> 🐾\nТвой питомец ждёт заботы, игр и новых приключений!\n\n"
+                         + pet_text(p), reply_markup=main_keyboard())
 
 
 @dp.message(Command("pet"))
@@ -112,50 +208,184 @@ async def pet_command(message: Message):
 
 @dp.message(Command("help"))
 async def help_command(message: Message):
-    await message.answer(
-        "<b>Команды SONYA PET</b>\n/start — начать\n/pet — состояние питомца\n/help — помощь",
-        reply_markup=pet_keyboard()
-    )
+    await message.answer("<b>Команды SONYA PET</b>\n/start — главное меню\n/pet — питомец\n/help — помощь",
+                         reply_markup=main_keyboard())
 
 
-@dp.callback_query(F.data.in_({"feed", "play", "sleep", "status"}))
+@dp.callback_query(F.data == "menu")
+async def menu(call: CallbackQuery):
+    await show(call, "🐾 <b>Главное меню SONYA PET</b>\nВыбирай, чем займёмся!", main_keyboard())
+
+
+@dp.callback_query(F.data == "pet")
+async def pet_screen(call: CallbackQuery):
+    await show(call, pet_text(get_pet(call.from_user.id)), pet_keyboard())
+
+
+@dp.callback_query(F.data.in_({"feed", "play", "sleep", "wash"}))
 async def pet_action(call: CallbackQuery):
-    p = get_pet(call.from_user.id)
+    uid = call.from_user.id
+    p = get_pet(uid)
     if call.data == "feed":
         if p["coins"] < 3:
-            await call.answer("Не хватает монет на еду.", show_alert=True)
-            return
-        update_pet(call.from_user.id, hunger=p["hunger"] + 25,
-                   happiness=p["happiness"] + 3, coins=p["coins"] - 3,
-                   xp=p["xp"] + 2)
-        answer = "🍎 Соня поела и стала чуточку счастливее!"
+            await call.answer("Не хватает монет на еду.", show_alert=True); return
+        update_pet(uid, hunger=p["hunger"] + 22, happiness=p["happiness"] + 3, coins=p["coins"] - 3)
+        answer = "🍎 Соня вкусно поела!"
     elif call.data == "play":
         if p["energy"] < 10:
-            await call.answer("Соня устала. Дай ей отдохнуть.", show_alert=True)
-            return
-        update_pet(call.from_user.id, happiness=p["happiness"] + 15,
-                   energy=p["energy"] - 10, hunger=p["hunger"] - 5,
-                   coins=p["coins"] + 2, xp=p["xp"] + 5)
-        answer = "🎾 Вы отлично поиграли! Соня получила опыт и 2 монеты."
+            await call.answer("Соня устала. Пусть отдохнёт.", show_alert=True); return
+        update_pet(uid, happiness=p["happiness"] + 12, energy=p["energy"] - 10,
+                   hunger=p["hunger"] - 5, coins=p["coins"] + 2)
+        answer = "🎾 Вы отлично поиграли! +2 монеты."
     elif call.data == "sleep":
-        update_pet(call.from_user.id, energy=p["energy"] + 30,
-                   happiness=p["happiness"] + 2, xp=p["xp"] + 1)
-        answer = "😴 Соня отдохнула и восстановила энергию."
+        update_pet(uid, energy=p["energy"] + 25, happiness=p["happiness"] + 2)
+        answer = "😴 Соня хорошенько отдохнула."
     else:
-        answer = "📊 Вот как сейчас чувствует себя Соня."
-    new_pet = get_pet(call.from_user.id)
-    await call.answer()
-    await call.message.edit_text(answer + "\n\n" + pet_text(new_pet), reply_markup=pet_keyboard())
+        update_pet(uid, cleanliness=100, coins=p["coins"] - 2 if p["coins"] >= 2 else p["coins"])
+        answer = "🧼 Соня чистая и довольная!" if p["coins"] >= 2 else "🧼 Соня освежилась бесплатно."
+    mark_action(uid, call.data)
+    add_xp(uid, 3)
+    await show(call, answer + "\n\n" + pet_text(get_pet(uid)), pet_keyboard())
+
+
+@dp.callback_query(F.data == "shop")
+async def shop(call: CallbackQuery):
+    rows = [[InlineKeyboardButton(text=f"{name} — {item['price']}🪙", callback_data="buy:" + name)]
+            for name, item in SHOP.items()]
+    rows.append([InlineKeyboardButton(text="⬅️ Меню", callback_data="menu")])
+    await show(call, "🛍️ <b>Магазин</b>\nВыбирай товары. Покупки сохраняются в инвентаре.", InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.startswith("buy:"))
+async def buy(call: CallbackQuery):
+    name = call.data[4:]
+    item = SHOP.get(name)
+    if not item:
+        await call.answer("Товар не найден.", show_alert=True); return
+    p = get_pet(call.from_user.id)
+    if p["coins"] < item["price"]:
+        await call.answer("Не хватает монет.", show_alert=True); return
+    update_pet(call.from_user.id, coins=p["coins"] - item["price"])
+    with closing(db()) as conn:
+        conn.execute("""INSERT INTO inventory(user_id,item,quantity) VALUES(?,?,1)
+                        ON CONFLICT(user_id,item) DO UPDATE SET quantity=quantity+1""",
+                     (call.from_user.id, name))
+        conn.commit()
+    await show(call, f"✅ Куплено: {escape(name)}!\n\n🪙 Осталось: {p['coins'] - item['price']}", main_keyboard())
+
+
+@dp.callback_query(F.data == "inventory")
+async def inventory(call: CallbackQuery):
+    await show(call, "🎒 <b>Твой инвентарь</b>\n" + inventory_text(call.from_user.id), main_keyboard())
+
+
+@dp.callback_query(F.data == "room")
+async def room(call: CallbackQuery):
+    p = get_pet(call.from_user.id)
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT item, quantity FROM inventory WHERE user_id=? AND quantity>0 AND item IN (?,?)",
+                            (call.from_user.id, "🛏️ Мягкая лежанка", "🌼 Цветок для комнаты")).fetchall()
+    decor = "\n".join(f"• {r['item']} × {r['quantity']}" for r in rows) or "Пока пустовато. Купи мебель в магазине!"
+    await show(call, f"🏠 <b>Дом Сони</b>\nУровень комнаты: {p['room_level']}\n\nУкрашения:\n{decor}",
+               InlineKeyboardMarkup(inline_keyboard=[
+                   [InlineKeyboardButton(text="🪴 Улучшить комнату — 30🪙", callback_data="upgrade_room")],
+                   [InlineKeyboardButton(text="🛍️ В магазин", callback_data="shop")],
+                   [InlineKeyboardButton(text="⬅️ Меню", callback_data="menu")]]))
+
+
+@dp.callback_query(F.data == "upgrade_room")
+async def upgrade_room(call: CallbackQuery):
+    p = get_pet(call.from_user.id)
+    if p["coins"] < 30:
+        await call.answer("Нужно 30 монет.", show_alert=True); return
+    update_pet(call.from_user.id, coins=p["coins"] - 30, room_level=p["room_level"] + 1)
+    await show(call, f"🎉 Комната улучшена до уровня {p['room_level'] + 1}!", main_keyboard())
+
+
+@dp.callback_query(F.data == "daily")
+async def daily(call: CallbackQuery):
+    uid = call.from_user.id
+    p = get_pet(uid)
+    today = date.today().isoformat()
+    if p["last_daily"] == today:
+        await call.answer("Подарок на сегодня уже получен. Загляни завтра!", show_alert=True); return
+    streak = p["streak"] + 1 if p["last_daily"] else 1
+    reward = min(10 + streak * 2, 40)
+    update_pet(uid, coins=p["coins"] + reward, streak=streak, last_daily=today)
+    await show(call, f"🎁 Ежедневный подарок получен!\n🪙 +{reward} монет\n🔥 Серия дней: {streak}", main_keyboard())
+
+
+@dp.callback_query(F.data == "quests")
+async def quests(call: CallbackQuery):
+    uid = call.from_user.id
+    today = date.today().isoformat()
+    with closing(db()) as conn:
+        done = {r["action"] for r in conn.execute("SELECT action FROM daily_progress WHERE user_id=? AND day=?",
+                                                  (uid, today)).fetchall()}
+    lines = ["📋 <b>Задания на сегодня</b>"]
+    for action, title, reward in QUESTS:
+        lines.append(("✅ " if action in done else "▫️ ") + f"{title} — {reward}🪙")
+    if all(action in done for action, _, _ in QUESTS):
+        lines.append("\n🌟 Все задания выполнены! Забери ежедневный подарок в меню.")
+    await show(call, "\n".join(lines), main_keyboard())
+
+
+@dp.callback_query(F.data == "game")
+async def game(call: CallbackQuery):
+    n = random.randint(1, 3)
+    # The answer is encoded in callback data; each round is a quick guess.
+    buttons = [[InlineKeyboardButton(text=str(i), callback_data=f"guess:{n}:{i}") for i in range(1, 4)]]
+    buttons.append([InlineKeyboardButton(text="⬅️ Меню", callback_data="menu")])
+    await show(call, "🎮 <b>Угадай число!</b>\nЯ загадала число от 1 до 3. Угадаешь — получишь 10 монет.", InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@dp.callback_query(F.data.startswith("guess:"))
+async def guess(call: CallbackQuery):
+    _, secret, choice = call.data.split(":")
+    p = get_pet(call.from_user.id)
+    if secret == choice:
+        update_pet(call.from_user.id, coins=p["coins"] + 10)
+        add_xp(call.from_user.id, 5)
+        msg = "🎉 Верно! +10 монет и +5 опыта!"
+    else:
+        msg = f"Почти! Я загадала {secret}. Попробуй ещё раз."
+    await show(call, msg, InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔁 Ещё раунд", callback_data="game")],
+        [InlineKeyboardButton(text="⬅️ Меню", callback_data="menu")]]))
+
+
+@dp.callback_query(F.data == "achievements")
+async def achievements(call: CallbackQuery):
+    uid = call.from_user.id
+    p = get_pet(uid)
+    earned = []
+    candidates = [
+        ("first_feed", "🍎 Первое кормление", p["hunger"] > 25),
+        ("level_3", "⭐ Уровень 3", p["level"] >= 3),
+        ("rich", "🪙 Богач — 100 монет", p["coins"] >= 100),
+        ("clean", "🧼 Чистюля", p["cleanliness"] == 100),
+        ("room_2", "🏠 Уютный дом", p["room_level"] >= 2),
+    ]
+    with closing(db()) as conn:
+        for code, title, condition in candidates:
+            if condition:
+                conn.execute("INSERT OR IGNORE INTO achievements(user_id,code,title) VALUES(?,?,?)",
+                             (uid, code, title))
+        rows = conn.execute("SELECT title FROM achievements WHERE user_id=? ORDER BY title", (uid,)).fetchall()
+        conn.commit()
+    earned = [r["title"] for r in rows]
+    await show(call, "🏆 <b>Достижения</b>\n" + ("\n".join("✅ " + t for t in earned) if earned else "Пока нет наград. Продолжай играть!"),
+               main_keyboard())
 
 
 @app.get("/")
 async def home():
-    return {"app": "SONYA PET", "status": "ok"}
+    return {"app": "SONYA PET", "status": "ok", "version": "2.0"}
 
 
 @app.get("/healthz")
 async def health():
-    return {"status": "ok", "bot_token_configured": bool(BOT_TOKEN)}
+    return {"status": "ok", "bot_token_configured": bool(BOT_TOKEN), "version": "2.0"}
 
 
 @app.post(WEBHOOK_PATH)
@@ -177,12 +407,9 @@ async def telegram_webhook(request: Request):
 async def on_startup():
     init_db()
     if bot and BASE_URL:
-        await bot.set_webhook(
-            BASE_URL + WEBHOOK_PATH,
-            secret_token=WEBHOOK_SECRET or None,
-            drop_pending_updates=False
-        )
-        log.info("SONYA PET webhook configured")
+        await bot.set_webhook(BASE_URL + WEBHOOK_PATH, secret_token=WEBHOOK_SECRET or None,
+                              drop_pending_updates=False)
+        log.info("SONYA PET 2.0 webhook configured")
     elif not BOT_TOKEN:
         log.warning("BOT_TOKEN is missing; add it in Render environment variables")
 
