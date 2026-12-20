@@ -282,6 +282,18 @@ def make_pet_image(p, action: str) -> BytesIO:
     return bio
 
 
+
+async def send_business_text(message: Message, text: str, **kwargs):
+    """Send a reply through the Telegram Business connection for this chat."""
+    if not bot:
+        raise RuntimeError("BOT_TOKEN is not configured")
+    return await bot.send_message(
+        chat_id=message.chat.id,
+        text=text,
+        business_connection_id=message.business_connection_id,
+        **kwargs,
+    )
+
 def pet_text(p):
     mood = "😊 Радуется" if p["happiness"] >= 65 else "😐 Спокойный" if p["happiness"] >= 30 else "🥺 Грустит"
     return (
@@ -303,7 +315,7 @@ async def show(call: CallbackQuery, text: str, keyboard=None):
     try:
         await call.message.edit_text(text, reply_markup=keyboard)
     except Exception:
-        await call.message.answer(text, reply_markup=keyboard)
+        await send_business_text(call.message, text, reply_markup=keyboard)
 
 
 
@@ -346,13 +358,13 @@ async def business_commands(message: Message, bot: Bot):
         logging.exception("Could not read Telegram Business connection")
         return
     if not connection or not connection.user or connection.user.id != message.from_user.id:
-        await message.answer("Команды управления доступны владельцу бизнес-аккаунта.")
+        await send_business_text(message, "Команды управления доступны владельцу бизнес-аккаунта.")
         return
 
     command = message.text.strip()
     chat_id = message.chat.id
     if command == ".help":
-        await message.answer(
+        await send_business_text(message, 
             "🐾 <b>SONYA PET Business</b>\n"
             "/start — открыть питомца\n/pet — показатели\n/help — помощь\n"
             ".groq — проверить ИИ\n.avto текст — ответить через ИИ\n"
@@ -360,33 +372,33 @@ async def business_commands(message: Message, bot: Bot):
             ".spam 5 текст — до 15 сообщений только в этом чате."
         )
     elif command == ".groq":
-        await message.answer(await ask_business_ai(chat_id, "Коротко представься как Соня."))
+        await send_business_text(message, await ask_business_ai(chat_id, "Коротко представься как Соня."))
     elif command.startswith(".avto "):
         prompt = command[6:].strip()
         if prompt:
-            await message.answer(await ask_business_ai(chat_id, prompt))
+            await send_business_text(message, await ask_business_ai(chat_id, prompt))
     elif command == ".mute":
         if chat_id in muted_chats:
             muted_chats.remove(chat_id)
-            await message.answer("Автоответы Сони снова включены в этом чате.")
+            await send_business_text(message, "Автоответы Сони снова включены в этом чате.")
         else:
             muted_chats.add(chat_id)
-            await message.answer("Автоответы Сони выключены в этом чате.")
+            await send_business_text(message, "Автоответы Сони выключены в этом чате.")
     elif command.startswith(".spam "):
         parts = command.split(maxsplit=2)
         if len(parts) != 3:
-            await message.answer("Формат: .spam 5 текст")
+            await send_business_text(message, "Формат: .spam 5 текст")
             return
         try:
             count = max(1, min(int(parts[1]), 15))
         except ValueError:
-            await message.answer("Укажи число от 1 до 15.")
+            await send_business_text(message, "Укажи число от 1 до 15.")
             return
         body = parts[2].strip()
         if not body:
             return
         for index in range(count):
-            await message.answer(body)
+            await send_business_text(message, body)
             if index < count - 1:
                 await asyncio.sleep(2)
 
@@ -396,7 +408,7 @@ async def start(message: Message):
     update_settings(message.from_user.id, chat_id=message.chat.id,
                     business_connection_id=message.business_connection_id)
     p = get_pet(message.from_user.id)
-    await message.answer("Привет! Это <b>SONYA PET 2.0</b> 🐾\nТвой питомец ждёт заботы, игр и новых приключений!\n\n"
+    await send_business_text(message, "Привет! Это <b>SONYA PET 2.0</b> 🐾\nТвой питомец ждёт заботы, игр и новых приключений!\n\n"
                          + pet_text(p), reply_markup=main_keyboard())
 
 
@@ -404,14 +416,14 @@ async def start(message: Message):
 async def pet_command(message: Message):
     update_settings(message.from_user.id, chat_id=message.chat.id,
                     business_connection_id=message.business_connection_id)
-    await message.answer(pet_text(get_pet(message.from_user.id)), reply_markup=pet_keyboard())
+    await send_business_text(message, pet_text(get_pet(message.from_user.id)), reply_markup=pet_keyboard())
 
 
 @dp.business_message(Command("help"))
 async def help_command(message: Message):
     update_settings(message.from_user.id, chat_id=message.chat.id,
                     business_connection_id=message.business_connection_id)
-    await message.answer("<b>Команды SONYA PET</b>\n/start — главное меню\n/pet — питомец\n/help — помощь",
+    await send_business_text(message, "<b>Команды SONYA PET</b>\n/start — главное меню\n/pet — питомец\n/help — помощь",
                          reply_markup=main_keyboard())
 
 
@@ -967,7 +979,7 @@ async def forget_chat(message: Message):
     with closing(db()) as conn:
         conn.execute("DELETE FROM chat_history WHERE user_id=?", (message.from_user.id,))
         conn.commit()
-    await message.answer("🧠 Я очистила историю наших разговоров. Начнём с чистого листа!")
+    await send_business_text(message, "🧠 Я очистила историю наших разговоров. Начнём с чистого листа!")
 
 
 @dp.business_message(F.text & ~F.text.startswith("/"))
@@ -986,7 +998,7 @@ async def talk_to_sonya(message: Message):
     update_settings(message.from_user.id, chat_id=message.chat.id,
                     business_connection_id=message.business_connection_id)
     if not GROQ_API_KEY:
-        await message.answer(
+        await send_business_text(message, 
             "🐾 Я пока не подключила свои мысли! Добавь GROQ_KEY в переменные Render, "
             "и мы сможем болтать.\n\nКоманда для очистки памяти: /forgetchat"
         )
@@ -1026,21 +1038,21 @@ async def talk_to_sonya(message: Message):
                 if response.status >= 400:
                     log.error("Groq API returned HTTP %s: %s", response.status,
                               str(data.get("error", data))[:500])
-                    await message.answer("🐾 У меня сейчас не получается ответить. Попробуй чуть позже!")
+                    await send_business_text(message, "🐾 У меня сейчас не получается ответить. Попробуй чуть позже!")
                     return
         answer = data["choices"][0]["message"]["content"].strip()
         if not answer:
             answer = "Мрр... я задумалась. Скажи что-нибудь ещё? 🐾"
         save_chat_message(message.from_user.id, "user", message.text)
         save_chat_message(message.from_user.id, "assistant", answer)
-        await message.answer(escape(answer))
+        await send_business_text(message, escape(answer))
         if get_settings(message.from_user.id)["voice_enabled"]:
             await send_voice_text(message.chat.id, answer, message.business_connection_id)
     except asyncio.TimeoutError:
-        await message.answer("🐾 Я задумалась слишком надолго. Попробуй ещё раз!")
+        await send_business_text(message, "🐾 Я задумалась слишком надолго. Попробуй ещё раз!")
     except Exception:
         log.exception("Groq chat request failed")
-        await message.answer("🐾 Что-то пошло не так с моими мыслями. Попробуй позже!")
+        await send_business_text(message, "🐾 Что-то пошло не так с моими мыслями. Попробуй позже!")
 
 
 @app.get("/")
