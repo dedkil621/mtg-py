@@ -1,4 +1,5 @@
 import asyncio
+import aiohttp
 import logging
 import os
 import random
@@ -23,6 +24,8 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 DB_PATH = os.getenv("DB_PATH", "/tmp/sonya_pet.sqlite3")
 WEBHOOK_PATH = "/telegram/webhook"
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 
 bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) if BOT_TOKEN else None
 dp = Dispatcher()
@@ -82,6 +85,10 @@ def init_db():
         conn.execute("""CREATE TABLE IF NOT EXISTS daily_progress (
             user_id INTEGER NOT NULL, day TEXT NOT NULL, action TEXT NOT NULL,
             PRIMARY KEY(user_id, day, action)
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS chat_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
         conn.commit()
 
@@ -376,6 +383,91 @@ async def achievements(call: CallbackQuery):
     earned = [r["title"] for r in rows]
     await show(call, "🏆 <b>Достижения</b>\n" + ("\n".join("✅ " + t for t in earned) if earned else "Пока нет наград. Продолжай играть!"),
                main_keyboard())
+
+
+
+def load_chat_history(user_id: int, limit: int = 12):
+    with closing(db()) as conn:
+        rows = conn.execute(
+            "SELECT role, content FROM chat_history WHERE user_id=? ORDER BY id DESC LIMIT ?",
+            (user_id, limit)
+        ).fetchall()
+    return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+
+
+def save_chat_message(user_id: int, role: str, content: str):
+    with closing(db()) as conn:
+        conn.execute("INSERT INTO chat_history(user_id, role, content) VALUES(?,?,?)",
+                     (user_id, role, content[:4000]))
+        conn.execute("""DELETE FROM chat_history WHERE user_id=? AND id NOT IN
+                        (SELECT id FROM chat_history WHERE user_id=? ORDER BY id DESC LIMIT 30)""",
+                     (user_id, user_id))
+        conn.commit()
+
+
+@dp.message(Command("forgetchat"))
+async def forget_chat(message: Message):
+    with closing(db()) as conn:
+        conn.execute("DELETE FROM chat_history WHERE user_id=?", (message.from_user.id,))
+        conn.commit()
+    await message.answer("🧠 Я очистила историю наших разговоров. Начнём с чистого листа!")
+
+
+@dp.message(F.text & ~F.text.startswith("/"))
+async def talk_to_sonya(message: Message):
+    if not GROQ_API_KEY:
+        await message.answer(
+            "🐾 Я пока не подключила свои мысли! Добавь GROQ_API_KEY в переменные Render, "
+            "и мы сможем болтать.\n\nКоманда для очистки памяти: /forgetchat"
+        )
+        return
+
+    p = get_pet(message.from_user.id)
+    mood = "радостная" if p["happiness"] >= 65 else "спокойная" if p["happiness"] >= 30 else "грустная"
+    system_prompt = (
+        "Ты Соня — дружелюбный виртуальный питомец в Telegram-игре SONYA PET. "
+        "Ты говоришь по-русски, тепло, живо и естественно, иногда используешь эмодзи. "
+        "Ты не называешь себя ChatGPT или моделью. Ты можешь шутить, задавать вопросы, "
+        "поддерживать беседу и предлагать игровые действия. Не утверждай, что видишь "
+        "реальный мир или можешь выполнять действия вне игры. Отвечай обычно коротко. "
+        f"Твои игровые показатели сейчас: настроение {mood} ({p['happiness']}/100), "
+        f"сытость {p['hunger']}/100, энергия {p['energy']}/100, уровень {p['level']}. "
+        "Учитывай эти показатели в разговоре, но не дави на игрока и не заставляй его "
+        "постоянно заходить в игру. Не проси личные данные."
+    )
+    history = load_chat_history(message.from_user.id)
+    history.append({"role": "user", "content": message.text[:2000]})
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": [{"role": "system", "content": system_prompt}, *history],
+        "temperature": 0.8,
+        "max_tokens": 450,
+    }
+    try:
+        timeout = aiohttp.ClientTimeout(total=35)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
+                json=payload,
+            ) as response:
+                data = await response.json(content_type=None)
+                if response.status >= 400:
+                    log.error("Groq API returned HTTP %s: %s", response.status,
+                              str(data.get("error", data))[:500])
+                    await message.answer("🐾 У меня сейчас не получается ответить. Попробуй чуть позже!")
+                    return
+        answer = data["choices"][0]["message"]["content"].strip()
+        if not answer:
+            answer = "Мрр... я задумалась. Скажи что-нибудь ещё? 🐾"
+        save_chat_message(message.from_user.id, "user", message.text)
+        save_chat_message(message.from_user.id, "assistant", answer)
+        await message.answer(escape(answer))
+    except asyncio.TimeoutError:
+        await message.answer("🐾 Я задумалась слишком надолго. Попробуй ещё раз!")
+    except Exception:
+        log.exception("Groq chat request failed")
+        await message.answer("🐾 Что-то пошло не так с моими мыслями. Попробуй позже!")
 
 
 @app.get("/")
