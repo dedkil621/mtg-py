@@ -284,7 +284,12 @@ def pet_text(p):
 
 
 async def show(call: CallbackQuery, text: str, keyboard=None):
-    await call.answer()
+    # Acknowledge the button quickly when possible. Telegram may expire callback
+    # queries while the webhook is busy; that must not prevent the screen update.
+    try:
+        await call.answer()
+    except Exception as exc:
+        log.debug("Callback acknowledgement skipped: %s", exc)
     try:
         await call.message.edit_text(text, reply_markup=keyboard)
     except Exception:
